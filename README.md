@@ -1,0 +1,2 @@
+# fftech
+ai teacher
