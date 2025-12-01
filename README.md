@@ -197,6 +197,310 @@ for frame in audio_stream:
 - 实时性强，延迟低（< 1 秒）
 - 适合儿童的说话节奏（允许停顿思考）
 
+### 2.2.2 打断机制 (Interrupt Detection)
+
+**场景**: 小朋友说"不好意思打断一下"时，AI 应该立即停止说话并礼貌回应。
+
+#### 实现策略
+
+**方案**: **实时 ASR + 关键词检测 + 音频停止**
+
+```python
+# 打断关键词列表
+INTERRUPT_KEYWORDS = [
+    "打断", "等等", "停一下", "等一下", "慢着",
+    "不对", "我想说", "我有问题", "老师等等"
+]
+
+class InterruptDetector:
+    def __init__(self, asr_model):
+        self.asr_model = asr_model
+        self.is_ai_speaking = False
+        self.interrupt_responses = [
+            "好的，你说",
+            "嗯，我听着呢",
+            "没问题，你讲",
+            "好的，什么事？"
+        ]
+    
+    def check_interrupt(self, audio_chunk):
+        """
+        实时检测打断（在 AI 说话时）
+        
+        Returns:
+            tuple: (is_interrupt: bool, text: str)
+        """
+        if not self.is_ai_speaking:
+            return False, ""
+        
+        # 实时 ASR 转录（使用流式 ASR）
+        partial_text = self.asr_model.transcribe_partial(audio_chunk)
+        
+        # 检测关键词
+        for keyword in INTERRUPT_KEYWORDS:
+            if keyword in partial_text:
+                return True, partial_text
+        
+        return False, partial_text
+    
+    def handle_interrupt(self):
+        """
+        处理打断：停止当前音频 + 发送礼貌回应
+        """
+        # 1. 停止当前正在播放的 TTS 音频
+        stop_current_audio()
+        
+        # 2. 发送简短的确认回应
+        import random
+        response = random.choice(self.interrupt_responses)
+        
+        # 3. 生成确认音频并发送
+        ack_audio = tts_model.generate(response)
+        send_to_client({
+            "mode": "append",
+            "segments": [{"id": "interrupt_ack", "text": response}],
+            "html": f"<audio id='interrupt_ack' src='interrupt_ack.mp3' autoplay></audio>",
+            "summary": "用户打断"
+        })
+        
+        # 4. 等待用户继续说话
+        self.is_ai_speaking = False
+```
+
+#### WebSocket 集成
+
+```python
+async def handle_audio_stream(websocket):
+    detector = InterruptDetector(asr_model)
+    
+    async for audio_chunk in websocket:
+        # 检测打断
+        is_interrupt, text = detector.check_interrupt(audio_chunk)
+        
+        if is_interrupt:
+            # 立即处理打断
+            detector.handle_interrupt()
+            
+            # 等待用户说完整的话
+            full_text = await wait_for_complete_speech(websocket)
+            
+            # 继续正常流程
+            response = llm.generate(full_text)
+            await send_response(websocket, response)
+        else:
+            # 正常的 VAD + ASR 流程
+            # ...
+```
+
+#### 前端配合
+
+前端需要支持**立即停止音频播放**：
+
+```javascript
+socket.on('stop_audio', () => {
+  // 停止所有正在播放的音频
+  document.querySelectorAll('audio').forEach(audio => {
+    audio.pause();
+    audio.currentTime = 0;
+  });
+});
+```
+
+**关键点**:
+- ✅ **实时检测**: 使用流式 ASR，不等说完就检测关键词
+- ✅ **快速响应**: 检测到打断后，< 500ms 停止音频
+- ✅ **礼貌回应**: 自动补一句"好的，你说"，体现 AI 的教养
+- ✅ **状态管理**: 打断后清空当前任务，等待新指令
+
+### 2.2.3 文本输入模式 (Text Input Mode for Testing)
+
+**场景**: 测试阶段没有麦克风，需要用文字代替语音输入。
+
+**实现**: 通过 URL 参数 `?input=text` 切换输入模式，跳过 ASR，直接进入 LLM → TTS → 前端渲染流程。
+
+#### 后端双接口设计
+
+```python
+from fastapi import FastAPI, WebSocket
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class TextInput(BaseModel):
+    text: str
+    session_id: str
+
+# 接口 1: 语音输入（正常模式）
+@app.websocket("/ws/audio")
+async def audio_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    
+    async for audio_chunk in websocket.iter_bytes():
+        # VAD 检测
+        status = vad_detector.process_frame(audio_chunk)
+        
+        if status == "SPEECH_END":
+            # ASR 转文本
+            text = asr_model.transcribe(audio_buffer)
+            
+            # 调用通用处理函数
+            response = await process_user_input(text, session_id)
+            await websocket.send_json(response)
+
+# 接口 2: 文本输入（测试模式）
+@app.post("/api/text")
+async def text_endpoint(input_data: TextInput):
+    """
+    跳过 ASR，直接处理文本
+    """
+    # 调用相同的处理函数
+    response = await process_user_input(input_data.text, input_data.session_id)
+    return response
+
+# 通用处理函数（ASR 之后的所有逻辑）
+async def process_user_input(text: str, session_id: str):
+    """
+    统一的处理流程：LLM → TTS → 返回结果
+    
+    Args:
+        text: 用户输入的文本（来自 ASR 或直接输入）
+        session_id: 会话 ID
+    
+    Returns:
+        dict: 包含 segments, html, mode 的响应
+    """
+    # 1. 获取历史上下文
+    history = session_manager.get_history(session_id)
+    
+    # 2. LLM 生成结构化响应
+    llm_response = llm.generate(
+        history=history,
+        user_input=text,
+        response_format={
+            "type": "json_schema",
+            "schema": {
+                "mode": "string",
+                "segments": "array",
+                "html": "string",
+                "summary": "string"
+            }
+        }
+    )
+    
+    # 3. TTS 批量生成音频
+    for segment in llm_response["segments"]:
+        audio_path = f"static/{segment['id']}.mp3"
+        tts_model.generate(segment["text"], output_path=audio_path)
+    
+    # 4. 更新历史
+    session_manager.add_message(session_id, "user", text)
+    session_manager.add_message(session_id, "assistant", 
+                                llm_response["segments"], 
+                                llm_response["summary"])
+    
+    return llm_response
+```
+
+#### 前端自适应
+
+前端根据 URL 参数自动切换输入模式：
+
+```javascript
+// 检测 URL 参数
+const urlParams = new URLSearchParams(window.location.search);
+const inputMode = urlParams.get('input') || 'audio';  // 默认语音模式
+
+if (inputMode === 'text') {
+  // 文本输入模式
+  initTextMode();
+} else {
+  // 语音输入模式
+  initAudioMode();
+}
+
+// 文本模式初始化
+function initTextMode() {
+  const inputBox = document.createElement('div');
+  inputBox.innerHTML = `
+    <div class="text-input-panel">
+      <textarea id="user-input" placeholder="输入你想说的话..."></textarea>
+      <button onclick="sendText()">发送</button>
+    </div>
+  `;
+  document.body.appendChild(inputBox);
+}
+
+async function sendText() {
+  const text = document.getElementById('user-input').value;
+  if (!text.trim()) return;
+  
+  // 调用文本接口
+  const response = await fetch('/api/text', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text: text,
+      session_id: SESSION_ID
+    })
+  });
+  
+  const data = await response.json();
+  
+  // 渲染响应（与语音模式完全相同）
+  renderResponse(data);
+  
+  // 清空输入框
+  document.getElementById('user-input').value = '';
+}
+
+// 语音模式初始化
+function initAudioMode() {
+  const socket = io('/ws/audio');
+  
+  navigator.mediaDevices.getUserMedia({ audio: true })
+    .then(stream => {
+      // 正常的语音流处理
+      // ...
+    });
+}
+
+// 通用渲染函数（两种模式共用）
+function renderResponse(data) {
+  const container = document.getElementById('lesson-container');
+  
+  if (data.mode === 'replace') {
+    container.innerHTML = data.html;
+  } else {
+    container.insertAdjacentHTML('beforeend', data.html);
+  }
+  
+  // 自动播放第一段音频
+  const firstAudio = container.querySelector('audio:not([data-played])');
+  if (firstAudio) {
+    firstAudio.play();
+    firstAudio.dataset.played = 'true';
+  }
+}
+```
+
+#### 使用方式
+
+**正常模式**（语音输入）:
+```
+http://localhost:8000/
+```
+
+**测试模式**（文本输入）:
+```
+http://localhost:8000/?input=text
+```
+
+**优势**:
+- ✅ **开发友好**: 无需麦克风即可测试 LLM + TTS + 前端渲染
+- ✅ **代码复用**: 后端 `process_user_input` 函数被两种模式共用
+- ✅ **无缝切换**: 只需改 URL 参数，无需修改代码
+- ✅ **完整体验**: 文本模式也会生成 TTS 音频，测试音画同步
+
 ### 2.3 历史管理与压缩 (History Management)
 
 **问题**: 如果一个应用题纠缠很久，历史数据会非常大。
